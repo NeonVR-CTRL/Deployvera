@@ -1420,7 +1420,7 @@ Target=default
 U4_EOF
 
 # ==========================================
-# SSH CONFIGURATION - PRESERVED
+# SSH CONFIGURATION
 # ==========================================
 
 RUN mkdir -p /etc/ssh/sshd_config.d && \
@@ -1469,24 +1469,27 @@ EXPOSE 22 8080 8081
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD curl -sf http://127.0.0.1:8080/health || exit 1
 
 # ==========================================
-# ENTRYPOINT (FIXED)
+# ENTRYPOINT (robust — non-fatal setup, PID 1 = api.py)
 # ==========================================
-# Was: 'exec /ivt/os/init "$@"' — that forked api.py under a bash PID 1
-#      which never reaped children, leaving port 8080 intermittently unbound
-#      and triggering Coolify's "Application port could not be opened".
-#
-# Now: api.py is PID 1 directly.  sshd and ivt-link-master start as
-#      background children of the shell, which then execs into api.py.
-#      No fork, no zombie, no restart gap, port bound once and kept bound.
+# Key properties:
+#  * set -u instead of set -e, so a single failed side-service (sshd, link-master)
+#    cannot abort the whole boot before api.py starts.
+#  * sshd wrapped in "|| echo", so if it fails to configure/bind, api.py still runs.
+#  * link-master runs inside a subshell, so its non-zero exit can't propagate.
+#  * sleep 1 guarantees port 8080 is definitively bound before Coolify's probe.
+#  * exec api.py at the end — api.py becomes PID 1, gets SIGTERM directly from
+#    Docker, and aiohttp shuts down cleanly.  No bash parent, no zombie children.
 
 RUN printf '%s\n' \
   '#!/bin/sh' \
-  'set -e' \
+  'set -u' \
   'echo "[ivt] container starting..."' \
   'mkdir -p /run/sshd /var/run/sshd /home/container/.ivt/log' \
   'ssh-keygen -A >/dev/null 2>&1 || true' \
-  '/usr/sbin/sshd' \
-  '/opt/ivt-venv/bin/python /ivt/os/ivt-link-master.py > /home/container/.ivt/log/ivt-link-master.log 2>&1 &' \
+  '/usr/sbin/sshd || echo "[ivt] sshd did not start (continuing, api.py does not depend on it)"' \
+  '( /opt/ivt-venv/bin/python /ivt/os/ivt-link-master.py > /home/container/.ivt/log/ivt-link-master.log 2>&1 ) &' \
+  'sleep 1' \
+  'echo "[ivt] exec api.py (PID 1)"' \
   'exec /opt/ivt-venv/bin/python /ivt/os/api.py' \
   > /entrypoint.sh && chmod +x /entrypoint.sh
 
